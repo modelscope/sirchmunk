@@ -241,7 +241,7 @@ class ConfidenceFusionPolicy:
                 route_confidence.setdefault(file_path, {})[route] = confidence
 
         if not rrf_scores:
-            return ConfidenceDecision([], {}, {}, {})
+            return ConfidenceDecision([], {}, {}, {}, {})
 
         max_rrf = max(rrf_scores.values()) or 1.0
         global_confidence: Dict[str, float] = {}
