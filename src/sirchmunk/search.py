@@ -1080,6 +1080,27 @@ class AgenticSearch(BaseSearch):
             await self._logger.warning(f"Parquet force_sync failed: {e}")
 
     @staticmethod
+    def _order_fallback_files(
+        read_file_ids: Set[str],
+        by_file: Dict[str, List[str]],
+    ) -> List[str]:
+        """Order fallback-cluster files: evidence insertion order first.
+
+        Files carrying recorded raw excerpts come first in first-recorded
+        order (approximates retrieval relevance, i.e. the A1 citation
+        ranking); remaining read files follow in deterministic dictionary
+        order — iterating a bare set() would make the citation ranking
+        nondeterministic.
+        """
+        return [
+            fp for fp in by_file
+            if fp in read_file_ids and by_file.get(fp)
+        ] + sorted(
+            fp for fp in read_file_ids
+            if fp not in by_file or not by_file.get(fp)
+        )
+
+    @staticmethod
     def _make_answer_cluster(
         query: str,
         answer: str,
@@ -2526,14 +2547,9 @@ class AgenticSearch(BaseSearch):
                 # Evidence-insertion order first (approximates retrieval
                 # relevance, i.e. first-recorded file ranks first in A1
                 # citations), remaining read files in deterministic
-                # dictionary order — iterating a bare set() would make the
-                # citation ranking nondeterministic.
-                fallback_files = [
-                    fp for fp in by_file
-                    if fp in context.read_file_ids and by_file.get(fp)
-                ] + sorted(
-                    fp for fp in context.read_file_ids
-                    if fp not in by_file or not by_file.get(fp)
+                # dictionary order.
+                fallback_files = self._order_fallback_files(
+                    context.read_file_ids, by_file,
                 )
                 context.cluster = self._make_answer_cluster(
                     query, answer, prefix, file_paths=fallback_files,
@@ -11547,12 +11563,14 @@ class AgenticSearch(BaseSearch):
         for page_number, content in recorded:
             snippet = f"[{fname} p.{page_number}]\n{content}"
             telemetry = getattr(context, "telemetry", None)
-            if isinstance(telemetry, dict):
-                snippets = telemetry.setdefault("evidence_snippets", [])
-                if len(snippets) < AgenticSearch._EVIDENCE_SNIPPET_MAX_COUNT:
-                    snippets.append(
-                        snippet[: AgenticSearch._EVIDENCE_SNIPPET_MAX_CHARS]
-                    )
+            if not isinstance(telemetry, dict):
+                telemetry = {}
+                setattr(context, "telemetry", telemetry)
+            snippets = telemetry.setdefault("evidence_snippets", [])
+            if len(snippets) < AgenticSearch._EVIDENCE_SNIPPET_MAX_COUNT:
+                snippets.append(
+                    snippet[: AgenticSearch._EVIDENCE_SNIPPET_MAX_CHARS]
+                )
             AgenticSearch._record_file_snippet(context, file_path, snippet)
 
     @staticmethod
