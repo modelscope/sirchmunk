@@ -221,6 +221,21 @@ _EVIDENCE_TRIAGE: bool = os.getenv("LENS_EVIDENCE_TRIAGE", "true").lower() == "t
 # appear in the evidence. Disable to fall back to inline-expression checking.
 _COMPUTATION_TRACE: bool = os.getenv("LENS_COMPUTATION_TRACE", "true").lower() == "true"
 
+# DEEP-mode paginated evidence recording. Paginated files (.pdf) go through
+# page-extraction branches that historically bypassed evidence telemetry, so
+# pages actually read never reached ``read_file_ids`` / ``evidence_snippets``
+# and downstream consumers saw an empty evidence chain. When enabled, the
+# three paginated extraction branches record per-page evidence, and the exact
+# grep-snippet route marks its files read. Disable to fall back to the
+# previous behaviour where paginated reads were invisible to telemetry.
+_DEEP_PAGINATED_EVIDENCE: bool = os.getenv("LENS_DEEP_PAGINATED_EVIDENCE", "true").lower() == "true"
+
+# Answer-cluster raw snippets. The unified fallback cluster historically
+# stuffed the synthesized answer into ``evidences[0].snippets``. When
+# enabled, per-file raw extraction snippets (``evidence_snippets_by_file``)
+# replace the answer text so citations carry real document excerpts.
+_ANSWER_CLUSTER_RAW_SNIPPETS: bool = os.getenv("LENS_ANSWER_CLUSTER_RAW_SNIPPETS", "true").lower() == "true"
+
 # Phase 1A: Format-agnostic retrieval — use snippet content (not filename
 # semantics) to score files and extract articles from JSON-lines shards.
 # Fixes catastrophic recall failure on corpora with meaningless filenames
@@ -3717,6 +3732,14 @@ class AgenticSearch(BaseSearch):
     evidence metrics. Bounds telemetry size independent of document length."""
     _EVIDENCE_SNIPPET_MAX_COUNT: int = 20
     """Overall cap on evidence snippets retained in telemetry per query."""
+    _EVIDENCE_SNIPPET_MAX_PER_FILE: int = 8
+    """Per-file cap on evidence snippets in the per-file aggregation
+    (``evidence_snippets_by_file``). Same value as the per-round page budget
+    so one round of full-page reads always fits."""
+    _MATCH_OVERLAP_MIN_CHARS: int = 6
+    """Minimum normalized length for a grep match line to participate in the
+    page-overlap ordering of short-document evidence. Excludes degenerate
+    one-character hits without any corpus-specific assumptions."""
     _TWO_STAGE_INTENTS: frozenset = frozenset({"computation", "comparison"})
     """Intents that benefit from a two-stage (extraction + synthesis) answer
     pipeline. Other intents skip Stage 1 to avoid redundant LLM cost."""
@@ -11414,6 +11437,128 @@ class AgenticSearch(BaseSearch):
         snippets = telemetry.setdefault("evidence_snippets", [])
         if len(snippets) < AgenticSearch._EVIDENCE_SNIPPET_MAX_COUNT:
             snippets.append(text[: AgenticSearch._EVIDENCE_SNIPPET_MAX_CHARS])
+        if _DEEP_PAGINATED_EVIDENCE:
+            AgenticSearch._record_file_snippet(context, file_path, text)
+
+    @staticmethod
+    def _record_file_snippet(
+        context: "SearchContext", file_path: str, text: str
+    ) -> None:
+        """Accumulate a bounded raw snippet per file in telemetry.
+
+        Mirrors extracted evidence into ``evidence_snippets_by_file`` keyed by
+        file path so the unified fallback cluster can surface real document
+        excerpts instead of the synthesized answer. Dedupes identical texts
+        within a file and enforces a per-file cap on top of the same global
+        budget as ``evidence_snippets``, so telemetry stays bounded regardless
+        of page count.
+        """
+        content = (text or "").strip()
+        if not content or not file_path:
+            return
+        telemetry = getattr(context, "telemetry", None)
+        if not isinstance(telemetry, dict):
+            telemetry = {}
+            setattr(context, "telemetry", telemetry)
+        by_file = telemetry.setdefault("evidence_snippets_by_file", {})
+        entries = by_file.setdefault(str(file_path), [])
+        if any(existing == content for existing in entries):
+            return
+        if len(entries) >= AgenticSearch._EVIDENCE_SNIPPET_MAX_PER_FILE:
+            return
+        if sum(len(items) for items in by_file.values()) >= (
+            AgenticSearch._EVIDENCE_SNIPPET_MAX_COUNT
+        ):
+            return
+        entries.append(content[: AgenticSearch._EVIDENCE_SNIPPET_MAX_CHARS])
+
+    @staticmethod
+    def _record_paginated_evidence(
+        context: "SearchContext",
+        file_path: str,
+        page_contents: List[Any],
+        *,
+        source: str,
+    ) -> None:
+        """Record per-page evidence for one paginated extraction batch.
+
+        Emits one snippet per non-empty page (``[<name> p.<n>]\n<text>``) so
+        every recorded excerpt traces back to the page it came from, instead
+        of concatenating pages and truncating to the first page's head. Marks
+        the file read once and logs one ``deep_file_extract`` entry carrying
+        the recorded page numbers; ``tokens`` is diagnostic only and does not
+        consume the evidence budget. Callers must not invoke this when
+        extraction failed or yielded no non-empty page — empty evidence is
+        never recorded.
+        """
+        recorded = [
+            (int(pc.page_number), (pc.content or "").strip())
+            for pc in page_contents
+            if getattr(pc, "content", None) and pc.content.strip()
+        ]
+        if not recorded:
+            return
+        fname = Path(file_path).name
+        context.mark_file_read(file_path)
+        context.add_log(
+            tool_name="deep_file_extract",
+            tokens=max(sum(len(t) for _n, t in recorded) // 4, 1),
+            metadata={
+                "file_path": file_path,
+                "path": file_path,
+                "source": source,
+                "pages": [n for n, _t in recorded],
+            },
+        )
+        for page_number, content in recorded:
+            snippet = f"[{fname} p.{page_number}]\n{content}"
+            telemetry = getattr(context, "telemetry", None)
+            if isinstance(telemetry, dict):
+                snippets = telemetry.setdefault("evidence_snippets", [])
+                if len(snippets) < AgenticSearch._EVIDENCE_SNIPPET_MAX_COUNT:
+                    snippets.append(
+                        snippet[: AgenticSearch._EVIDENCE_SNIPPET_MAX_CHARS]
+                    )
+            AgenticSearch._record_file_snippet(context, file_path, snippet)
+
+    @staticmethod
+    def _order_pages_by_match_overlap(
+        file_path: str,
+        page_contents: List[Any],
+        match_snippets: Optional[Dict[str, List[str]]],
+    ) -> List[Any]:
+        """Order extracted pages with grep-overlapping pages first.
+
+        Short documents are extracted in full, so recording order decides
+        which pages survive the per-file snippet cap. Pages containing any
+        grep match line for this file (format-agnostic normalized text
+        containment, no page-number parsing) are recorded first in page
+        order; remaining pages follow in page order. Without match signal,
+        plain page order is kept.
+        """
+        pages = list(page_contents)
+        lines = [
+            str(line)
+            for line in ((match_snippets or {}).get(str(file_path)) or [])
+        ]
+        normalized = [
+            " ".join(line.split()).casefold()
+            for line in lines
+        ]
+        normalized = [
+            n for n in normalized
+            if len(n) >= AgenticSearch._MATCH_OVERLAP_MIN_CHARS
+        ]
+        if not normalized:
+            return pages
+
+        def _overlaps(content: Optional[str]) -> bool:
+            text = " ".join((content or "").split()).casefold()
+            return any(n in text or text in n for n in normalized)
+
+        priority = [pc for pc in pages if _overlaps(pc.content)]
+        rest = [pc for pc in pages if pc not in priority]
+        return priority + rest
 
     async def _digest_evidence(
         self,
@@ -12023,7 +12168,15 @@ class AgenticSearch(BaseSearch):
                     tokens=max(len(block) // 4, 1),
                     metadata={"file_path": file_path, "path": file_path},
                 )
-                self._record_evidence_snippet(context, block)
+                if _DEEP_PAGINATED_EVIDENCE:
+                    # The exact route answers from these lines directly and
+                    # never calls _agentic_retrieve, so without this the
+                    # matched files stay invisible to read_file_ids/sources.
+                    context.mark_file_read(file_path)
+                self._record_evidence_snippet(
+                    context, block,
+                    file_path=file_path if _DEEP_PAGINATED_EVIDENCE else None,
+                )
             self._record_context_telemetry(
                 context,
                 warm_start_exact_snippets=True,
@@ -12171,8 +12324,17 @@ class AgenticSearch(BaseSearch):
                 content = None
             if content:
                 # Snippet only: the loop already logged the file_read, so
-                # avoid a second retrieval-log entry for the same read.
-                self._record_evidence_snippet(context, content)
+                # avoid a second retrieval-log entry for the same read. Only
+                # non-paginated files carry per-file provenance here — the
+                # paginated fallback re-extracts the whole document, which is
+                # not page-level evidence.
+                is_paginated = (
+                    Path(fp).suffix.lower() in AgenticSearch._PAGINATED_EXTENSIONS
+                )
+                self._record_evidence_snippet(
+                    context, content,
+                    file_path=None if is_paginated else fp,
+                )
         should_save = bool(answer) and answer != _NO_RESULTS_MESSAGE
         return answer, should_save
 
@@ -12220,12 +12382,20 @@ class AgenticSearch(BaseSearch):
         return answer
 
     @staticmethod
-    def _record_evidence_snippet(context: "SearchContext", content: str) -> None:
+    def _record_evidence_snippet(
+        context: "SearchContext",
+        content: str,
+        file_path: Optional[str] = None,
+    ) -> None:
         """Append a bounded evidence snippet to telemetry without re-logging.
 
         Used when the retrieval op was already logged elsewhere (e.g. the agent
         loop's own file_read) but the extracted text still needs to reach
-        sentence-level evidence metrics.
+        sentence-level evidence metrics. When *file_path* is provided, the
+        text additionally joins the per-file aggregation so the unified
+        fallback cluster can surface raw excerpts for that file; callers pass
+        a path only when the text has real per-file provenance (e.g. exact
+        grep blocks or non-paginated full-text reads).
         """
         text = (content or "").strip()
         if not text:
@@ -12234,6 +12404,8 @@ class AgenticSearch(BaseSearch):
         if not isinstance(telemetry, dict):
             telemetry = {}
             setattr(context, "telemetry", telemetry)
+        if file_path and _DEEP_PAGINATED_EVIDENCE:
+            AgenticSearch._record_file_snippet(context, file_path, text)
         snippets = telemetry.setdefault("evidence_snippets", [])
         if len(snippets) < AgenticSearch._EVIDENCE_SNIPPET_MAX_COUNT:
             snippets.append(text[: AgenticSearch._EVIDENCE_SNIPPET_MAX_CHARS])
@@ -12367,6 +12539,14 @@ class AgenticSearch(BaseSearch):
                             )
                     pages_extracted[fp] = set(all_pages)
                     total_pages += tp
+                    if _DEEP_PAGINATED_EVIDENCE:
+                        self._record_paginated_evidence(
+                            context, fp,
+                            self._order_pages_by_match_overlap(
+                                fp, contents, match_snippets,
+                            ),
+                            source="paginated_short",
+                        )
                 except Exception as exc:
                     await self._logger.warning(
                         f"[Phase 4] Full extraction of short doc {fname} failed: {exc}"
@@ -12632,6 +12812,10 @@ class AgenticSearch(BaseSearch):
                     pages_extracted.setdefault(fp, set()).update(capped)
                     total_pages += len(capped)
                     round_fetched_any = True
+                    if _DEEP_PAGINATED_EVIDENCE:
+                        self._record_paginated_evidence(
+                            context, fp, contents, source="paginated_outline",
+                        )
                 except Exception as exc:
                     await self._logger.warning(
                         f"[Phase 4] Page extraction failed for {fname}: {exc}"
@@ -12722,6 +12906,10 @@ class AgenticSearch(BaseSearch):
                                 f"{pc.content}"
                             )
                     pages_extracted.setdefault(fp, set()).update(pages)
+                    if _DEEP_PAGINATED_EVIDENCE:
+                        self._record_paginated_evidence(
+                            context, fp, contents, source="paginated_fallback",
+                        )
                 except Exception:
                     continue
 
