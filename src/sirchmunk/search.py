@@ -1085,12 +1085,19 @@ class AgenticSearch(BaseSearch):
         answer: str,
         prefix: str = "FS",
         file_paths: Optional[List[str]] = None,
+        file_snippets: Optional[Dict[str, List[str]]] = None,
     ) -> KnowledgeCluster:
         """Create a fallback KnowledgeCluster wrapping an answer string.
 
         Used when the full evidence pipeline didn't produce a cluster
         (e.g. FAST early-termination or ReAct fallback).  Populates all
         key attributes so callers never receive a half-empty cluster.
+
+        When *file_snippets* carries raw per-file extraction excerpts
+        (``evidence_snippets_by_file`` telemetry), they replace the
+        synthesized answer in ``snippets`` so citations expose real document
+        text; files without raw excerpts keep the previous answer-snippet
+        behaviour. Callers that don't pass *file_snippets* are unaffected.
         """
         _digest = hashlib.sha256(query.encode("utf-8")).hexdigest()[:8]
         resources = [
@@ -1102,14 +1109,18 @@ class AgenticSearch(BaseSearch):
         evidences: List[EvidenceUnit] = []
         for i, fp in enumerate(file_paths or []):
             doc_id = hashlib.sha256(fp.encode("utf-8")).hexdigest()[:12]
+            raw_snippets = (file_snippets or {}).get(fp) or []
             evidences.append(
                 EvidenceUnit(
                     doc_id=doc_id,
                     file_or_url=fp,
                     summary=answer if answer else f"Source file for: {query[:500]}",
                     is_found=True,
-                    # First evidence gets the answer snippet; others get empty to avoid duplication
-                    snippets=[answer_snippet] if i == 0 and answer_snippet else [],
+                    # Raw per-file excerpts win; the first evidence falls
+                    # back to the answer snippet, others stay empty to
+                    # avoid duplication
+                    snippets=list(raw_snippets) if raw_snippets
+                    else ([answer_snippet] if i == 0 and answer_snippet else []),
                     extracted_at=datetime.now(timezone.utc),
                 )
             )
@@ -2506,10 +2517,33 @@ class AgenticSearch(BaseSearch):
             context.cluster = cluster
         else:
             # Use read_file_ids from context if available, otherwise empty
-            fallback_files = list(context.read_file_ids) if context.read_file_ids else None
-            context.cluster = cluster or self._make_answer_cluster(
-                query, answer, prefix, file_paths=fallback_files,
-            )
+            if cluster is None and _ANSWER_CLUSTER_RAW_SNIPPETS and context.read_file_ids:
+                telemetry = getattr(context, "telemetry", None)
+                by_file = (
+                    telemetry.get("evidence_snippets_by_file") or {}
+                    if isinstance(telemetry, dict) else {}
+                )
+                # Evidence-insertion order first (approximates retrieval
+                # relevance, i.e. first-recorded file ranks first in A1
+                # citations), remaining read files in deterministic
+                # dictionary order — iterating a bare set() would make the
+                # citation ranking nondeterministic.
+                fallback_files = [
+                    fp for fp in by_file
+                    if fp in context.read_file_ids and by_file.get(fp)
+                ] + sorted(
+                    fp for fp in context.read_file_ids
+                    if fp not in by_file or not by_file.get(fp)
+                )
+                context.cluster = self._make_answer_cluster(
+                    query, answer, prefix, file_paths=fallback_files,
+                    file_snippets=by_file or None,
+                )
+            else:
+                fallback_files = list(context.read_file_ids) if context.read_file_ids else None
+                context.cluster = cluster or self._make_answer_cluster(
+                    query, answer, prefix, file_paths=fallback_files,
+                )
 
         return self._render_search_output(
             context,
