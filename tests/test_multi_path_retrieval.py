@@ -657,7 +657,10 @@ async def test_dominant_exact_route_uses_snippets_before_document_extraction() -
     )
 
     assert "reference value 391" in evidence
-    assert "/corpus/report.pdf" not in context.read_file_ids
+    # The exact route answers from these lines alone, so the matched file must
+    # be marked read (LENS_DEEP_PAGINATED_EVIDENCE, default on) to reach
+    # read_file_ids / sources; previously it was silently dropped.
+    assert "/corpus/report.pdf" in context.read_file_ids
     assert context.retrieval_logs[0].tool_name == "exact_match_snippet"
     assert context.telemetry["warm_start_exact_only"] is True
 
